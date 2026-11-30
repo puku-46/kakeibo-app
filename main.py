@@ -22,17 +22,30 @@ MEMBERS_FILE = Path(__file__).parent / "members.csv"
 DATA_SHEET = "家計簿"
 MEMBERS_SHEET = "入力者"
  
-COLUMNS = ["日付", "カテゴリ", "店名", "金額", "カード利用額", "入力者", "購入場所", "メモ"]
+# ★「品名」を末尾に追加（家電などの買い替え時期を見るため）
+COLUMNS = ["日付", "カテゴリ", "店名", "金額", "カード利用額", "入力者", "購入場所", "メモ", "品名"]
 MEMBER_COLUMNS = ["名前"]
 NUM_COLS = ["金額", "カード利用額"]
-TEXT_COLS = ["カテゴリ", "店名", "入力者", "購入場所", "メモ"]
+TEXT_COLS = ["カテゴリ", "店名", "入力者", "購入場所", "メモ", "品名"]
  
+# ★「家電」を追加
 CATEGORIES = [
     "食費", "外食", "ペット", "日用品", "医療費",
-    "スマホ代", "ネット・通信", "交通費", "光熱費", "その他",
+    "家電", "スマホ代", "ネット・通信", "交通費", "光熱費", "その他",
 ]
 BUDGET_CATEGORIES = ["食費", "外食", "日用品", "ペット", "医療費"]
 BUDGET_OPTIONS = [0, 5000, 10000, 20000, 30000, 40000, 50000, 70000, 100000, 150000]
+
+# ★ 買い替えサイクルの「目安年数」（購入が1回だけの品名に使います。お好みで書き換えてください）
+LIFESPAN_GUIDE = {
+    "エアコン": 10,
+    "冷蔵庫": 10,
+    "洗濯機": 8,
+    "テレビ": 10,
+    "電子レンジ": 8,
+    "掃除機": 7,
+    "炊飯器": 6,
+}
  
  
 # ==========================================
@@ -228,15 +241,15 @@ def save_data(df):
     st.cache_data.clear()
  
  
-def append_record(record):
-    """1件だけ追加する（ほかの人が同時に入力しても、上書きで消えにくい）"""
+def append_records(records):
+    """複数件をまとめて追加する（ほかの人が同時に入力しても、上書きで消えにくい）"""
     if use_sheets():
         ws = get_worksheet(DATA_SHEET, tuple(COLUMNS))
-        ws.append_row([record[c] for c in COLUMNS], value_input_option="RAW")
+        ws.append_rows([[r[c] for c in COLUMNS] for r in records], value_input_option="RAW")
     else:
         df = read_fresh()
         df["日付"] = df["日付"].dt.strftime("%Y-%m-%d")
-        df = pd.concat([df, pd.DataFrame([record])], ignore_index=True)
+        df = pd.concat([df, pd.DataFrame(records)], ignore_index=True)
         _write(DATA_SHEET, DATA_FILE, COLUMNS, df)
     st.cache_data.clear()
  
@@ -266,14 +279,70 @@ def pie_chart(series, label):
     )
  
  
-def bar_chart(series, label):
+def bar_chart(series, label, sort_desc=True):
     data = series.reset_index()
     data.columns = [label, "金額"]
     return alt.Chart(data).mark_bar().encode(
-        x=alt.X(f"{label}:N", sort="-y"),
+        x=alt.X(f"{label}:N", sort="-y" if sort_desc else None),
         y=alt.Y("金額:Q"),
         tooltip=[label, "金額"],
     )
+ 
+ 
+def split_card_amount(card_amount, amounts):
+    """1回の会計のカード利用額を、各行の金額に比例して振り分ける（合計は必ず一致）"""
+    total = sum(amounts)
+    result, remain = [], int(card_amount)
+    for i, a in enumerate(amounts):
+        if i == len(amounts) - 1:
+            c = remain
+        else:
+            c = int(round(card_amount * a / total)) if total else 0
+        c = max(0, min(c, a, remain))
+        result.append(c)
+        remain -= c
+    return result
+
+
+def build_replacement_table(df_all):
+    """品名ごとに、購入回数・平均間隔・次回の買い替え予測をまとめる"""
+    today = pd.Timestamp(datetime.date.today())
+    items = df_all[df_all["品名"] != ""].sort_values("日付")
+    rows = []
+    for name, g in items.groupby("品名"):
+        dates = list(g["日付"])
+        last = dates[-1]
+        last_price = int(g.iloc[-1]["金額"])
+        interval, basis = None, "—"
+        if len(dates) >= 2:
+            interval = (dates[-1] - dates[0]).days / 365.25 / (len(dates) - 1)
+            basis = "実績"
+        elif name in LIFESPAN_GUIDE:
+            interval = float(LIFESPAN_GUIDE[name])
+            basis = "目安"
+        next_date, status = None, ""
+        if interval:
+            next_date = last + pd.Timedelta(days=int(interval * 365.25))
+            if next_date < today:
+                status = "⚠️ 予測時期を過ぎています"
+            elif next_date < today + pd.Timedelta(days=365):
+                status = "1年以内"
+        rows.append({
+            "品名": name,
+            "購入回数": len(dates),
+            "前回購入日": last.strftime("%Y-%m-%d"),
+            "前回金額": last_price,
+            "間隔(年)": round(interval, 1) if interval else None,
+            "根拠": basis,
+            "次回の予測": next_date.strftime("%Y年%m月") if next_date is not None else "—",
+            "状態": status,
+            "_next": next_date,
+        })
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return table
+    table["_sort"] = table["_next"].fillna(pd.Timestamp("2100-01-01"))
+    return table.sort_values("_sort").drop(columns=["_sort"]).reset_index(drop=True)
  
  
 def build_card_message(month, card_df):
@@ -344,6 +413,7 @@ with tab1:
     existing = load_data()
     members = load_members()
     past_stores = sorted({s for s in existing["店名"] if s})
+    past_items = sorted({s for s in existing["品名"] if s})
  
     date = st.date_input("日付", datetime.date.today(), key="input_date")
     category = st.selectbox("カテゴリ", CATEGORIES, key="input_category")
@@ -372,52 +442,117 @@ with tab1:
             )
  
         st.markdown("---")
-        amount = st.number_input("金額（円）※実際に支払った額", min_value=0, step=100, value=0)
-        card_amount = st.number_input(
-            "うちクレジットカード利用額（円）※カード払いがなければ0",
+        picked_item = st.selectbox("品名（家電など、買い替え時期を見たい物のとき・任意）", [""] + past_items)
+        new_item = st.text_input("品名（新しい品名はこちらに入力。例：冷蔵庫、エアコン(リビング)）")
+        amount = st.number_input(
+            "金額（円）※このカテゴリ分として実際に支払った額",
             min_value=0, step=100, value=0,
         )
+        card_amount = st.number_input(
+            "うちクレジットカード利用額（円）※会計全体のカード払い額。なければ0",
+            min_value=0, step=100, value=0,
+        )
+
+        st.markdown("---")
+        st.markdown("🧾 **【同じ会計に、ほかのカテゴリの買い物も含まれる場合】**")
+        st.caption(
+            "上の「金額」にはこのカテゴリ分だけを入力し、残りを下の表に追加してください（行は表の下の＋で増やせます）。"
+            "日付・お店・支払い区分などは共通になり、カード利用額は金額に応じて自動で振り分けます。"
+        )
+        extra_df = st.data_editor(
+            pd.DataFrame({
+                "カテゴリ": pd.Series(dtype="object"),
+                "金額": pd.Series(dtype="int64"),
+                "品名": pd.Series(dtype="object"),
+            }),
+            num_rows="dynamic",
+            column_config={
+                "カテゴリ": st.column_config.SelectboxColumn(options=CATEGORIES),
+                "金額": st.column_config.NumberColumn(min_value=0, step=100, format="%d"),
+                "品名": st.column_config.TextColumn(),
+            },
+            hide_index=True,
+            key="extra_rows",
+        )
+ 
         user_memo = st.text_input("メモ（自由記入）")
         submit_button = st.form_submit_button(label="記録する")
  
     if submit_button:
         store = new_store.strip() or picked_store
+        item = new_item.strip() or picked_item
+
+        # --- 記録する行を組み立てる（1行目＝上の入力、2行目以降＝同じ会計の追加分）---
+        rows = []
+        if amount > 0:
+            rows.append({"カテゴリ": category, "金額": int(amount), "品名": item})
+        extra_error = False
+        if extra_df is not None:
+            for _, r in extra_df.iterrows():
+                c = r.get("カテゴリ")
+                a = r.get("金額")
+                c = "" if pd.isna(c) else str(c).strip()
+                a = 0 if pd.isna(a) else int(a)
+                p = r.get("品名")
+                p = "" if pd.isna(p) else str(p).strip()
+                if a > 0 and not c:
+                    extra_error = True
+                elif c and a > 0:
+                    rows.append({"カテゴリ": c, "金額": a, "品名": p})
+        total_amount = sum(r["金額"] for r in rows)
+
         if members and not person:
             st.warning("支払い区分を選んでください。")
-        elif amount == 0:
+        elif extra_error:
+            st.error("下の表に、カテゴリが未選択の行があります。カテゴリを選んでください。")
+        elif total_amount == 0:
             st.warning("金額が0円です。金額を入力してください。")
-        elif card_amount > amount:
-            st.error("カード利用額が金額を超えています。入力を確認してください。")
+        elif card_amount > total_amount:
+            st.error("カード利用額が支払い総額を超えています。入力を確認してください。")
         else:
             memo_parts = []
             if category == "外食" and total_price > amount:
                 memo_parts.append(f"【総額:{total_price:,}円 / 優待利用:{total_price - amount:,}円】")
             if user_memo.strip():
                 memo_parts.append(user_memo.strip())
- 
+            main_memo = " ".join(memo_parts)
+            other_memo = user_memo.strip()
+
             # 同じ内容の記録がすでにあれば、あとで知らせる（重複入力の防止）
-            is_dup = bool(
-                (
-                    (existing["日付"] == pd.Timestamp(date))
-                    & (existing["カテゴリ"] == category)
-                    & (existing["店名"] == store)
-                    & (existing["金額"] == amount)
-                ).any()
+            is_dup = any(
+                bool(
+                    (
+                        (existing["日付"] == pd.Timestamp(date))
+                        & (existing["カテゴリ"] == r["カテゴリ"])
+                        & (existing["店名"] == store)
+                        & (existing["金額"] == r["金額"])
+                    ).any()
+                )
+                for r in rows
             )
- 
-            append_record({
-                "日付": date.strftime("%Y-%m-%d"),
-                "カテゴリ": category,
-                "店名": store,
-                "金額": int(amount),
-                "カード利用額": int(card_amount),
-                "入力者": person or "",
-                "購入場所": purchase_place,
-                "メモ": " ".join(memo_parts),
-            })
+
+            cards = split_card_amount(card_amount, [r["金額"] for r in rows])
+            records = []
+            for i, (r, cd) in enumerate(zip(rows, cards)):
+                is_main = (r["カテゴリ"] == category and i == 0)
+                records.append({
+                    "日付": date.strftime("%Y-%m-%d"),
+                    "カテゴリ": r["カテゴリ"],
+                    "店名": store,
+                    "金額": r["金額"],
+                    "カード利用額": cd,
+                    "入力者": person or "",
+                    "購入場所": purchase_place,
+                    "メモ": main_memo if is_main else other_memo,
+                    "品名": r["品名"],
+                })
+            append_records(records)
             if person:
                 st.session_state["last_person"] = person
-            st.success("記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
+            if len(records) > 1:
+                st.success(f"{len(records)}件に分けて記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
+            else:
+                st.success("記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
             if is_dup:
                 st.warning(
                     "⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
@@ -469,8 +604,8 @@ with tab2:
         # --- 履歴の確認・編集・削除 ---
         st.subheader("📝 履歴の確認・編集")
         st.caption(
-            "※値はダブルクリックで直接変更できます。削除は「削除」列にチェックを入れて、"
-            "「変更を確定して保存する」を押してください。"
+            "※値はダブルクリックで直接変更できます（過去の買い物に「品名」を後から入れることもできます）。"
+            "削除は「削除」列にチェックを入れて、「変更を確定して保存する」を押してください。"
         )
  
         view = df_month[COLUMNS].copy()
@@ -545,15 +680,81 @@ with tab3:
         st.info("データがまだありません。「📝 支出の入力」タブから入力してください。")
     else:
         df_all = add_year_month(df_all)
+
+        # --- 買い替えサイクル予測（全期間のデータから）---
+        st.subheader("🔧 買い替えサイクル予測")
+        st.caption(
+            "「品名」が入っている買い物から、品名ごとの買い替え間隔を計算します。"
+            "2回以上買っていれば実績の平均間隔、1回だけの場合は目安年数（登録がある品名のみ）で予測します。"
+        )
+        repl = build_replacement_table(df_all)
+        if repl.empty:
+            st.info("品名が入力された記録がまだありません。入力画面の「品名」、またはレポートタブの表の「品名」列に入力してください。")
+        else:
+            st.dataframe(repl.drop(columns=["_next"]), hide_index=True)
+            today_ts = pd.Timestamp(datetime.date.today())
+            future = repl[repl["_next"].notna()].copy()
+            if not future.empty:
+                future["予測年"] = future["_next"].apply(lambda d: max(d.year, today_ts.year))
+                by_year = future.groupby("予測年")["前回金額"].sum()
+                by_year.index = [f"{y}年" for y in by_year.index]
+                st.caption("今後の買い替えで見込まれる金額（前回の購入金額で計算。予測時期を過ぎたものは今年に含みます）")
+                st.altair_chart(bar_chart(by_year, "予測年", sort_desc=False))
+        st.divider()
+
+        # --- 集計期間の選択 ---
+        st.subheader("🗓️ 集計期間")
         months = sorted(df_all["年月"].unique(), reverse=True)
-        sel = st.selectbox("分析する月", months, key="analysis_month")
-        dfm = df_all[df_all["年月"] == sel]
+        mode = st.radio("集計期間の選び方", ["月を選ぶ", "直近12か月", "期間を指定"], horizontal=True, key="analysis_mode")
+        if mode == "月を選ぶ":
+            sel = st.selectbox("分析する月", months, key="analysis_month")
+            dfm = df_all[df_all["年月"] == sel]
+            ym_key = sel.replace("年", "_").replace("月", "")
+        else:
+            if mode == "直近12か月":
+                end = pd.Timestamp(datetime.date.today())
+                start = end - pd.DateOffset(years=1) + pd.Timedelta(days=1)
+            else:
+                rng = st.date_input(
+                    "期間（開始日と終了日）",
+                    value=(df_all["日付"].min().date(), df_all["日付"].max().date()),
+                    key="analysis_range",
+                )
+                if not isinstance(rng, (tuple, list)) or len(rng) != 2:
+                    st.info("開始日と終了日の両方を選んでください。")
+                    st.stop()
+                start, end = pd.Timestamp(rng[0]), pd.Timestamp(rng[1])
+            dfm = df_all[(df_all["日付"] >= start) & (df_all["日付"] <= end)]
+            sel = f"{start:%Y/%m/%d}〜{end:%Y/%m/%d}"
+            ym_key = f"{start:%Y%m%d}-{end:%Y%m%d}"
+
+        if dfm.empty:
+            st.info("この期間のデータはありません。")
+            st.stop()
+
+        # --- 期間の内訳 ---
+        st.subheader(f"📈 {sel} の支出")
+        s1, s2 = st.columns(2)
+        s1.metric("総支出", f"{int(dfm['金額'].sum()):,} 円")
+        s2.metric("カード利用額", f"{int(dfm['カード利用額'].sum()):,} 円")
+        cat_sum = dfm.groupby("カテゴリ")["金額"].sum().sort_values(ascending=False)
+        cc1, cc2 = st.columns(2)
+        with cc1:
+            st.dataframe(cat_sum)
+        with cc2:
+            st.altair_chart(pie_chart(cat_sum, "カテゴリ"))
+        if dfm["年月"].nunique() > 1:
+            st.caption("月ごとの支出")
+            st.altair_chart(bar_chart(dfm.groupby("年月")["金額"].sum(), "年月", sort_desc=False))
  
         # --- クレジットカード ---
         st.subheader("💳 クレジットカード利用額")
         card_total = int(dfm["カード利用額"].sum())
-        st.metric(f"{sel} のカード利用額（翌月引き落としの目安）", f"{card_total:,} 円")
-        st.caption("※実際の引き落とし月は、カードの締め日・支払日によって変わります。")
+        card_label = f"{sel} のカード利用額"
+        if mode == "月を選ぶ":
+            card_label += "（翌月引き落としの目安）"
+            st.caption("※実際の引き落とし月は、カードの締め日・支払日によって変わります。")
+        st.metric(card_label, f"{card_total:,} 円")
         card_df = dfm[dfm["カード利用額"] > 0][["日付", "店名", "入力者", "カテゴリ", "カード利用額"]].sort_values("日付")
         with st.expander(f"カード払いの明細（{len(card_df)}件）"):
             card_view = card_df.copy()
@@ -572,20 +773,19 @@ with tab3:
                 else:
                     st.warning(info)
 
-        # --- 入力者別 ---
         # --- 支払い区分別 ---
         st.subheader("👤 支払い区分別の支出")
         person_sum = dfm[dfm["入力者"] != ""].groupby("入力者")["金額"].sum().sort_values(ascending=False)
         if person_sum.empty:
-            st.info("支払い区分が入力された記録が、この月にはまだありません。")
+            st.info("支払い区分が入力された記録が、この期間にはまだありません。")
         else:
             st.dataframe(person_sum.rename_axis("支払い区分"))
         
  
         # --- お店別 ---
         st.subheader("🏪 お店別の支出")
-        scope = st.radio("集計期間", ["選択した月", "全期間"], horizontal=True, key="store_scope")
-        target = dfm if scope == "選択した月" else df_all
+        scope = st.radio("集計期間", ["選んだ期間", "全期間"], horizontal=True, key="store_scope")
+        target = dfm if scope == "選んだ期間" else df_all
         with_store = target[target["店名"] != ""]
         missing = len(target) - len(with_store)
         if missing:
@@ -614,7 +814,7 @@ with tab3:
             picked = st.multiselect("通知するお店を選ぶ（複数選べます）", list(store_sum.index))
             with_detail = st.checkbox("日ごとの明細も付ける")
             if picked:
-                title = sel if scope == "選択した月" else "全期間"
+                title = sel if scope == "選んだ期間" else "全期間"
                 store_text = st.text_area(
                     "お店別の送信内容（編集できます）",
                     build_store_message(title, with_store, picked, with_detail),
@@ -629,7 +829,6 @@ with tab3:
 
         # --- CSVエクスポート ---
         st.subheader("📥 CSVエクスポート")
-        ym_key = sel.replace("年", "_").replace("月", "")
         e1, e2, e3 = st.columns(3)
         with e1:
             st.download_button(
@@ -649,7 +848,7 @@ with tab3:
             )
         with e3:
             if store_sum is not None:
-                label = "お店別の集計（選択した月）" if scope == "選択した月" else "お店別の集計（全期間）"
+                label = "お店別の集計（選んだ期間）" if scope == "選んだ期間" else "お店別の集計（全期間）"
                 st.download_button(
                     label,
                     data=to_csv_bytes(store_sum.reset_index()),
@@ -657,4 +856,3 @@ with tab3:
                     mime="text/csv",
                     key="export_store",
                 )
- 
