@@ -3,6 +3,7 @@ name: monthly-card-notice
 on:
   schedule:
     - cron: "19 0 2 * *"
+    - cron: "30 8 2 12 *" 
   workflow_dispatch:
 
 jobs:
