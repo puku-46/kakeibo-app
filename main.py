@@ -8,6 +8,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 import json 
+from inbox_tab import render_inbox_tab
  
 st.set_page_config(page_title="手軽な家計簿アプリ", page_icon="💰")
  
@@ -402,7 +403,7 @@ if use_sheets():
 else:
     st.caption("💾 保存先：このアプリ内のCSV（公開環境では再起動で消えます。スプレッドシートの設定をしてください）")
  
-tab1, tab2, tab3 = st.tabs(["📝 支出の入力", "📊 レポート・履歴・印刷", "🔍 分析"])
+tab1, tab2, tab3 = st.tabs(["📝 支出の入力", "📊 レポート・履歴・印刷", "🔍 分析", "📥 受付箱"])
  
 # ==========================================
 # タブ1：支出の入力
@@ -558,7 +559,19 @@ with tab1:
                     "⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
                     "重複でないか確認してください（レポートタブで削除できます）。"
                 )
- 
+
+# ==========================================
+# タブ4:受付箱（OCR受付アプリから取り込む）
+#   ※ タブ3の途中に st.stop() があるため、タブ3より前に置きます
+# ==========================================
+with tab4:
+    render_inbox_tab(
+        append_records=append_records,
+        load_data=load_data,
+        load_members=load_members,
+        categories=CATEGORIES,
+    )
+
 # ==========================================
 # タブ2：レポート・履歴・印刷
 # ==========================================
