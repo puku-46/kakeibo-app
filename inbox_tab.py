@@ -130,7 +130,7 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
         for x in p["items"]:
             g = guess_category(x["品名"])
             rows0.append({
-                "登録する": True,
+                "登録する": int(x["金額"]) > 0,          # マイナスの行（ショップカードなど）は、初めはオフ
                 "品名": x["品名"],
                 "金額": int(x["金額"]),
                 "カテゴリ": g if g in categories else default_cat,
