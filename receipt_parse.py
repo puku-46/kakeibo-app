@@ -7,7 +7,8 @@ Streamlit に依存しません。使い方:
     p["store"]      お店の名前の推定（分からなければ ""）
     p["total"]      合計金額（分からなければ 0）
     p["card"]       クレジットカードで払った額（無ければ 0）
-    p["items"]      品目のリスト [{"品名": ..., "金額": ...}, ...]（値引きはマイナス）
+    p["items"]      品目のリスト [{"品名": ..., "金額": ...}, ...]（値引きは直前の商品から差し引き済み）
+    p["raw_items"]  値引きを別の行のままにした品目のリスト（値引きはマイナス）
     p["items_sum"]  品目の合計
     p["check"]      "ok"＝品目の合計と合計金額が一致 / "ng"＝一致しない / "none"＝確認できない
 
@@ -36,6 +37,23 @@ STORE_KEYWORDS = [
     (r"ビックカメラ", "ビックカメラ"),
     (r"ヤマダ", "ヤマダ電機"),
 ]
+
+# 品名からカテゴリを推定するルール（左：品名に含まれる文字／右：家計簿のカテゴリ）
+# 目安です。当てはまらないものは「ふだんのカテゴリ」になります。よく買う物をここに足していってください。
+CATEGORY_RULES = [
+    (r"サプリ|ビタミン|PROBIOTIC|プロバイオ|ビオスリー|整腸|錠|カプセル|コラーゲン|ルテイン|グルコサミン|青汁|乳酸菌", "サプリ・市販薬"),
+    (r"洗剤|柔軟剤|ティッシュ|トイレット|ペーパー|シャンプー|リンス|コンディショナー|ボディソープ|ハミガキ|歯ブラシ|化粧水|乳液|マスク|ラップ|ゴミ袋|スポンジ|電池|ハンドソープ|除菌|消臭|アルミホイル", "日用品"),
+    (r"ドッグフード|キャットフード|猫砂|ペット(?!ボトル)", "ペット"),
+]
+
+
+def guess_category(name):
+    """品名からカテゴリを推定する。当てはまらなければ None"""
+    for pattern, cat in CATEGORY_RULES:
+        if re.search(pattern, name or "", flags=re.IGNORECASE):
+            return cat
+    return None
+
 
 _NUM = re.compile(r"\d{1,3}(?:[,\.]\d{3})+|\d+")      # 1,298 / 1.298（誤読）/ 298
 _ITEM_LINE = re.compile(r"^\s*(\d{4,8})[_\s]+(.*?)\s*(-)?\s*([A-Za-z])\s*$")
@@ -140,7 +158,10 @@ def parse_items(lines):
     金額は、行の中の数字のうち最大のものを使う（桁区切りの誤読で、どちらかの欄が欠けても拾えるように）。"""
     items = []
     prev = ""
+    seen_total = False
     for line in lines:
+        if "小計" not in line and re.search(r"合計(?!数)", line):
+            seen_total = True
         m = _ITEM_LINE.match(line)
         if m and prev:
             rest = re.sub(r"(\d)[\.,]\s+(\d{3})(?!\d)", r"\1,\2", m.group(2))
@@ -150,11 +171,59 @@ def parse_items(lines):
                 amount = max(nums)
                 if m.group(3):
                     amount = -amount
-                items.append({"品名": _clean_name(prev), "金額": amount})
+                items.append({"品名": _clean_name(prev), "金額": amount, "合計後": seen_total})
                 prev = ""
                 continue
         prev = line
     return items
+
+
+def merge_discounts(raw_items):
+    """値引き（マイナスの行）を、直前の商品に差し引いて1行にまとめる。
+    「合計」の後ろに出てくるマイナス行（ショップカードなど）は、商品の値引きではないので、そのまま残す。"""
+    merged = []
+    for it in raw_items:
+        if it["金額"] < 0 and not it.get("合計後") and merged and not merged[-1].get("合計後") and merged[-1]["金額"] > 0:
+            merged[-1] = dict(merged[-1], 金額=merged[-1]["金額"] + it["金額"])
+        else:
+            merged.append(dict(it))
+    return [{"品名": m["品名"], "金額": m["金額"]} for m in merged]
+
+
+def split_card_amount(card_amount, amounts):
+    """1回の会計のカード利用額を、各行の金額に比例して振り分ける（合計は必ず一致）"""
+    total = sum(amounts)
+    result, remain = [], int(card_amount)
+    for i, a in enumerate(amounts):
+        if i == len(amounts) - 1:
+            c = remain
+        else:
+            c = int(round(card_amount * a / total)) if total else 0
+        c = max(0, min(c, a, remain))
+        result.append(c)
+        remain -= c
+    return result
+
+
+def group_by_category(rows, default_category):
+    """品目の表（[{"登録する","品名","金額","カテゴリ"}, ...]）を、カテゴリごとにまとめる。
+    「登録する」がオンの行だけが対象。カテゴリが空なら default_category。順番は最初に出た順。
+    返り値: [{"カテゴリ", "金額", "品名リスト"}, ...]"""
+    groups = {}
+    for r in rows:
+        if not r.get("登録する", True):
+            continue
+        cat = r.get("カテゴリ")
+        if not isinstance(cat, str) or not cat:
+            cat = default_category
+        try:
+            amount = int(r.get("金額") or 0)
+        except (TypeError, ValueError):
+            amount = 0
+        g = groups.setdefault(cat, {"カテゴリ": cat, "金額": 0, "品名リスト": []})
+        g["金額"] += amount
+        g["品名リスト"].append(str(r.get("品名") or ""))
+    return list(groups.values())
 
 
 # ------------------------------------------------------------
@@ -164,9 +233,9 @@ def parse_receipt(text):
     text = text or ""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     total = find_total(lines)
-    items = parse_items(lines)
-    items_sum = sum(i["金額"] for i in items)
-    if items and total:
+    raw_items = parse_items(lines)
+    items_sum = sum(i["金額"] for i in raw_items)
+    if raw_items and total:
         check = "ok" if items_sum == total else "ng"
     else:
         check = "none"
@@ -175,7 +244,8 @@ def parse_receipt(text):
         "store": guess_store(text),
         "total": total,
         "card": find_card(lines),
-        "items": items,
+        "items": merge_discounts(raw_items),      # 値引きを商品に差し引いた品目
+        "raw_items": raw_items,                   # 値引きを別の行のままにした品目（参考）
         "items_sum": items_sum,
         "check": check,
     }
