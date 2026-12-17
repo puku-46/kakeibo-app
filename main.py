@@ -8,7 +8,14 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 import json 
-from inbox_tab import render_inbox_tab
+#from inbox_tab import render_inbox_tab
+try:
+    from inbox_tab import render_inbox_tab
+    _INBOX_ERROR = ""
+except Exception:
+    import traceback
+    render_inbox_tab = None
+    _INBOX_ERROR = traceback.format_exc()
  
 st.set_page_config(page_title="手軽な家計簿アプリ", page_icon="💰")
  
@@ -565,12 +572,18 @@ with tab1:
 #   ※ タブ3の途中に st.stop() があるため、タブ3より前に置きます
 # ==========================================
 with tab4:
-    render_inbox_tab(
-        append_records=append_records,
-        load_data=load_data,
-        load_members=load_members,
-        categories=CATEGORIES,
-    )
+    if render_inbox_tab is None:
+        st.error("受付箱の部品を読み込めませんでした。下のメッセージを、そのまま貼ってください。")
+        st.code(_INBOX_ERROR)
+    else:
+        render_inbox_tab(
+            append_records=append_records,
+            load_data=load_data,
+            load_members=load_members,
+            categories=CATEGORIES,
+        )
+
+
 
 # ==========================================
 # タブ2：レポート・履歴・印刷
