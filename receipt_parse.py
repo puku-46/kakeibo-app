@@ -17,6 +17,7 @@ Streamlit に依存しません。使い方:
 それ以外のレシートでは、日付・お店・合計だけを取り出します。
 """
 import datetime
+import math
 import re
 
 # お店の名前の推定用（左：レシートに出てくる文字（大文字小文字は区別しない）／右：家計簿に入れる名前）
@@ -29,6 +30,7 @@ STORE_KEYWORDS = [
     (r"イオン|AEON", "イオン"),
     (r"ドン・?キホーテ", "ドン・キホーテ"),
     (r"ダイソー|DAISO", "ダイソー"),
+    (r"アンドブリッジ|&\s*BRIDGE", "アンドブリッジ"),
     (r"ニトリ", "ニトリ"),
     (r"マツモトキヨシ|マツキヨ", "マツモトキヨシ"),
     (r"ウエルシア", "ウエルシア"),
@@ -56,7 +58,7 @@ CATEGORY_RULES = [
                        r"|ボディソープ|ハンドソープ|ハミガキ|歯磨|歯ブラシ|デンタル|フロス|洗顔|化粧水|乳液|日焼け止め|カミソリ|綿棒|コットン"
                        r"|おむつ|オムツ|ナプキン|マスク|(?<!チキン)ラップ(?!サンド)|サランラップ|クレラップ|ホイル|ゴミ袋|ポリ袋|保存袋|ジップ|ZIPLOC"
                        r"|スポンジ|電池|電球|除菌|消臭|芳香"
-                       r"|ワイヤーフリー|ブラジャー|\bBRA\b|ショーツ|\bSHORTS\b|下着|靴下|\bSOCKS?\b|ソックス|インナー|パジャマ|タオル|\bTOWELS?\b|Tシャツ|\bPANTS\b|パンツ|手袋"),
+                       r"|ニット|プルオーバー|セーター|カーディガン|ブラウス|ワンピース|スカート|パーカー|ジーンズ|デニム|雑貨|ワイヤーフリー|ブラジャー|\bBRA\b|ショーツ|\bSHORTS\b|下着|靴下|\bSOCKS?\b|ソックス|インナー|パジャマ|タオル|\bTOWELS?\b|Tシャツ|\bPANTS\b|パンツ|手袋"),
     ("その他",         r"ギフト|商品券|ショップカード|SHOP ?CARD"),
 ]
 
@@ -192,6 +194,60 @@ def parse_items(lines):
     return items
 
 
+# ------------------------------------------------------------
+# 形C：商品名と金額が同じ行（「ニット ¥9,000」）で、値引きが「★割引(60%) -5,400」の形のレシート
+# ------------------------------------------------------------
+_C_PRICE = re.compile(r"^(?P<name>.*?[ぁ-んァ-ン一-龥A-Za-z].*?)\s*[¥￥]\s*(?P<amt>\d{1,3}(?:,\d{3})+|\d+)\s*$")
+_C_DISC = re.compile(r"割引.*?-\s*(?P<amt>\d{1,3}(?:,\d{3})+|\d+)\s*$")
+_C_SKIP = re.compile(
+    r"小計|合計|税|対象|優待券|商品券|ギフト|クレジット|カード|お釣|お預|現金|ポイント|返品|電話|TEL|登録番号|利用|金額|お買|ご請求|領収|釣|預かり|値引|割引|クーポン"
+)
+
+
+def parse_items_c(lines):
+    """「商品名 ¥金額」の行を品目とし、その後ろの「割引 -金額」の行を、直前の品目から差し引く"""
+    items = []
+    for line in lines:
+        m = _C_DISC.search(line)
+        if m and "割引" in line:
+            if items:
+                items[-1]["金額"] -= to_int(m.group("amt"))
+            continue
+        m = _C_PRICE.match(line)
+        if m and not _C_SKIP.search(m.group("name")):
+            items.append({"品名": _clean_name(m.group("name")), "金額": to_int(m.group("amt")), "合計後": False})
+    return items
+
+
+_VOUCHER = re.compile(
+    r"^\s*(?:株主優待券|優待券|商品券|ギフト券|ギフトカード|図書カード|クオカード|QUOカード|お買物券)\s*[:：]?\s*[¥￥]?\s*(\d{1,3}(?:,\d{3})+|\d+)"
+)
+_TAX_EXTRA = re.compile(r"外税(?:額)?\s*[:：]?\s*[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)")
+
+
+def find_voucher(lines):
+    """優待券・商品券などで払った額（支払いの行）の合計"""
+    return sum(to_int(m.group(1)) for m in (_VOUCHER.match(l) for l in lines) if m)
+
+
+def find_tax_extra(lines):
+    """外税（品目の金額に含まれず、あとから加わる消費税）の合計。「外税対象額」の行は数えない"""
+    return sum(to_int(m.group(1)) for m in (_TAX_EXTRA.search(l) for l in lines) if m)
+
+
+def distribute(amounts, delta):
+    """合計に delta（加える額。引くときはマイナス）を、各金額に比例して配り、合計がぴったり合うようにする"""
+    total = sum(amounts)
+    if not amounts or total <= 0 or delta == 0:
+        return list(amounts)
+    raw = [delta * a / total for a in amounts]
+    base = [math.floor(r) for r in raw]
+    rest = delta - sum(base)
+    for i in sorted(range(len(amounts)), key=lambda i: raw[i] - base[i], reverse=True)[:rest]:
+        base[i] += 1
+    return [max(0, a + b) for a, b in zip(amounts, base)]
+
+
 def merge_discounts(raw_items):
     """値引き（マイナスの行）を、直前の商品に差し引いて1行にまとめる。
     「合計」の後ろに出てくるマイナス行（ショップカードなど）は、商品の値引きではないので、そのまま残す。"""
@@ -247,10 +303,19 @@ def parse_receipt(text):
     text = text or ""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     total = find_total(lines)
-    raw_items = parse_items(lines)
+    tax_extra = find_tax_extra(lines)
+    voucher = find_voucher(lines)
+    expected = (total - tax_extra) if (total and tax_extra) else total      # 外税のときは、品目の合計＝合計−外税
+
+    raw_a = parse_items(lines)                      # コストコ型（商品名の次の行に金額）
+    raw_c = parse_items_c(lines)                    # 商品名と金額が同じ行の型
+    cands = [("A", raw_a, merge_discounts(raw_a)), ("C", raw_c, list(raw_c))]
+    matched = [c for c in cands if c[1] and total and sum(i["金額"] for i in c[1]) == expected]
+    form, raw_items, items = matched[0] if matched else max(cands, key=lambda c: len(c[1]))
+
     items_sum = sum(i["金額"] for i in raw_items)
     if raw_items and total:
-        check = "ok" if items_sum == total else "ng"
+        check = "ok" if items_sum == expected else "ng"
     else:
         check = "none"
     return {
@@ -258,8 +323,12 @@ def parse_receipt(text):
         "store": guess_store(text),
         "total": total,
         "card": find_card(lines),
-        "items": merge_discounts(raw_items),      # 値引きを商品に差し引いた品目
+        "items": [{"品名": i["品名"], "金額": i["金額"]} for i in items],   # 値引きを商品に差し引いた品目
         "raw_items": raw_items,                   # 値引きを別の行のままにした品目（参考）
         "items_sum": items_sum,
         "check": check,
+        "tax_extra": tax_extra,                   # 外税（あとから加わる消費税）
+        "voucher": voucher,                       # 優待券・商品券で払った額
+        "expected": expected,                     # 品目の合計がこの額になるはず
+        "form": form,
     }
