@@ -24,7 +24,7 @@ import streamlit as st
 
 from inbox import list_pending, mark_discarded, mark_imported
 from category_memory import learn, load_memory, lookup
-from receipt_parse import group_by_category, guess_category, parse_receipt, split_card_amount
+from receipt_parse import distribute, group_by_category, guess_category, parse_receipt, split_card_amount
 
 DEST = "家計簿"            # 受付箱の「宛先」
 MODE_SPLIT = "品目ごとにカテゴリを分けて登録"
@@ -119,12 +119,20 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
     k = f"ib_{iid}_"
 
     # --- 読み取り結果の確認 ---
+    voucher = int(p.get("voucher") or 0)
+    tax_extra = int(p.get("tax_extra") or 0)
+    expected = int(p.get("expected") or p["total"])
     if p["check"] == "ok":
-        st.success(f"検算OK：品目の合計と、合計金額（{p['total']:,}円）が一致しました。")
+        if tax_extra:
+            st.success(
+                f"検算OK：品目の合計 {p['items_sum']:,}円 ＋ 外税 {tax_extra:,}円 ＝ 合計金額 {p['total']:,}円。"
+            )
+        else:
+            st.success(f"検算OK：品目の合計と、合計金額（{p['total']:,}円）が一致しました。")
     elif p["check"] == "ng":
-        diff = p["items_sum"] - p["total"]
+        diff = p["items_sum"] - expected
         st.warning(
-            f"検算が合いません：品目の合計 {p['items_sum']:,}円 ／ 合計金額 {p['total']:,}円（差 {diff:+,}円）。"
+            f"検算が合いません：品目の合計 {p['items_sum']:,}円 ／ 品目の合計になるはずの額 {expected:,}円（差 {diff:+,}円）。"
             "読み違いがないか、読み取った文字と金額を確認してください。"
         )
     elif p["total"] == 0:
@@ -132,6 +140,15 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
 
     with st.expander("📄 読み取った文字を見る"):
         st.text(text)
+
+    deduct = False
+    if voucher > 0:
+        deduct = st.checkbox(
+            f"優待券・商品券の利用分（{voucher:,}円）を引いて、実際に支払った額で登録する",
+            value=True, key=k + "vch",
+        )
+    if tax_extra > 0:
+        st.caption(f"※外税（{tax_extra:,}円）は、品目の金額に含まれていないので、カテゴリごとの金額に比例して加えます。")
 
     # --- 登録のしかた ---
     if p["items"]:
@@ -189,6 +206,13 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
         )
         edited_rows = edited.to_dict("records")
         groups = group_by_category(edited_rows, default_cat)
+        pos = [g for g in groups if g["金額"] > 0]
+        amts = [g["金額"] for g in pos]
+        if tax_extra:
+            amts = distribute(amts, tax_extra)                 # 外税を、カテゴリの金額に比例して加える
+        if voucher and deduct:
+            amts = distribute(amts, -voucher)                  # 優待券の利用分を、比例して引く
+        groups = [dict(g, 金額=a) for g, a in zip(pos, amts)] + [g for g in groups if g["金額"] <= 0]
         # 提案から直した行（登録する行のみ）→ 覚える候補
         for r0, r1 in zip(rows0, edited_rows):
             cat1 = r1.get("カテゴリ")
@@ -202,11 +226,12 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
             hide_index=True,
         )
         note = f"登録する合計：{total_sel:,}円"
-        if p["total"] and total_sel == p["total"]:
-            st.success(note + "（レシートの合計と一致）")
-        elif p["total"]:
+        paid = (p["total"] - (voucher if deduct else 0)) if p["total"] else 0
+        if paid and total_sel == paid:
+            st.success(note + ("（レシートの合計から、優待券の分を引いた額と一致）" if (voucher and deduct) else "（レシートの合計と一致）"))
+        elif paid:
             st.info(
-                note + f"（レシートの合計 {p['total']:,}円との差 {total_sel - p['total']:+,}円。"
+                note + f"（レシートの金額 {paid:,}円との差 {total_sel - paid:+,}円。"
                 "登録しない行や、金額を直した分の差なら問題ありません）"
             )
         else:
@@ -230,7 +255,11 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
         category, amount = None, 0
         if mode == MODE_ONE:
             category = st.selectbox("カテゴリ", categories, key=k + "cat")
-            amount = st.number_input("金額（円）", min_value=0, step=100, value=int(p["total"]), key=k + "amount")
+            amount_default = max(int(p["total"]) - (voucher if deduct else 0), 0)
+            amount = st.number_input(
+                "金額（円）※実際に支払った額", min_value=0, step=100,
+                value=amount_default, key=k + f"amount_{int(deduct)}",
+            )
             card_default = int(p["card"])
         else:
             card_default = min(int(p["card"]), max(int(total_sel), 0))
@@ -238,7 +267,10 @@ def render_inbox_tab(append_records, load_data, load_members, categories):
             "うちクレジットカード利用額（円）※会計全体のカード払い額",
             min_value=0, step=100, value=card_default, key=k + "card",
         )
-        memo = st.text_input("メモ", f"受付ID:{iid}", key=k + "memo")
+        memo_default = f"受付ID:{iid}"
+        if voucher and deduct:
+            memo_default += f" 【総額:{int(p['total']):,}円 / 優待利用:{voucher:,}円】"
+        memo = st.text_input("メモ", memo_default, key=k + f"memo_{int(deduct)}")
         if mode == MODE_SPLIT:
             st.caption("※カード利用額は、カテゴリごとの金額に応じて自動で振り分けて登録します。")
         learn_on = False
