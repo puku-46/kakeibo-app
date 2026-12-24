@@ -1,9 +1,9 @@
 name: monthly-card-notice
 
 on:
-  schedule:
-    - cron: "19 0 2 * *"
-    - cron: "30 8 2 12 *" 
+  # 定時実行は GitHub の schedule ではなく、外部サービス(cron-job.org)から起動する。
+  #   毎月2日 9:00(日本時間)
+  # (GitHub の schedule は半日以上遅れることがあるため)
   workflow_dispatch:
 
 jobs:
