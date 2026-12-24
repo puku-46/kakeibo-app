@@ -415,17 +415,47 @@ tab1, tab2, tab3, tab4 = st.tabs(["📝 支出の入力", "📊 レポート・�
 # ==========================================
 # タブ1：支出の入力
 # ==========================================
+# ==========================================
+# タブ1：支出の入力（シンプル版）
+#   ・「同じ会計に、ほかのカテゴリの買い物も含まれる場合」の表をなくしました
+#     （複数カテゴリのレシートは、「📥 受付箱」から、品目ごとに自動で登録します）
+#   ・お店・品名は、1つの欄で「選ぶ」も「入力する」もできます
+#   ・品名は、長く使う物（家電など）のカテゴリを選んだときだけ出ます
+#   ・クレジットカードは、金額を入れる代わりに、チェック1つ（全額カード払い）にしました
+# ==========================================
+
+# 品名の欄を出すカテゴリ（長く使う物。増やしたいときは、ここに書き足します）
+LONG_LIFE_CATEGORIES = ["家電"]
+
+
+def pick_or_type(label, options, key, placeholder="選ぶか、そのまま入力"):
+    """過去の入力から選ぶことも、新しく入力することも、1つの欄でできるようにする。
+    古い版のStreamlitでは、「選ぶ欄」と「入力欄」の2つに分けて出す。"""
+    try:
+        v = st.selectbox(label, list(options), index=None, accept_new_options=True,
+                         placeholder=placeholder, key=key)
+        return (v or "").strip()
+    except TypeError:
+        picked = st.selectbox(f"{label}（過去から選ぶ）", [""] + list(options), key=key)
+        typed = st.text_input(f"{label}（新しい場合はこちらに入力）", key=key + "_new")
+        return (typed or picked or "").strip()
+
+
 with tab1:
     st.header("支出の入力")
- 
+    st.caption("レシートの写真は「📥 受付箱」から、品目ごとに自動で登録できます。ここは、レシートのない支出や、手入力用です。")
+
     existing = load_data()
     members = load_members()
     past_stores = sorted({s for s in existing["店名"] if s})
     past_items = sorted({s for s in existing["品名"] if s})
- 
-    date = st.date_input("日付", datetime.date.today(), key="input_date")
-    category = st.selectbox("カテゴリ", CATEGORIES, key="input_category")
- 
+
+    c1, c2 = st.columns(2)
+    with c1:
+        date = st.date_input("日付", datetime.date.today(), key="input_date")
+    with c2:
+        category = st.selectbox("カテゴリ", CATEGORIES, key="input_category")
+
     with st.form(key="kakeibo_form", clear_on_submit=True):
         person = None
         if members:
@@ -434,133 +464,64 @@ with tab1:
             person = st.selectbox("支払い区分", members, index=idx, placeholder="選んでください")
         else:
             st.info("支払い区分が未登録です。「🔍 分析」タブの「支払い区分の登録」から登録できます。")
- 
-        purchase_place = st.radio("購入場所", ["実店舗", "ネット販売"], horizontal=True)
- 
-        picked_store = st.selectbox("お店の名前（過去に使ったお店から選ぶ・任意）", [""] + past_stores)
-        new_store = st.text_input("お店の名前（新しいお店や、選ばない場合はこちらに入力）")
- 
+
+        store = pick_or_type("お店の名前（任意）", past_stores, key="in_store")
+
+        item = ""
+        if category in LONG_LIFE_CATEGORIES:
+            item = pick_or_type("品名（買い替え時期を見るための記録。例：冷蔵庫、エアコン(リビング)）",
+                                past_items, key="in_item")
+
         total_price = 0
         if category == "外食":
-            st.markdown("---")
-            st.markdown("🍽️ **【株主優待の利用】**")
             total_price = st.number_input(
-                "支払総額（メニューの合計金額・定価。優待を使わない場合は0）",
+                "🍽️ 株主優待を使ったとき：メニューの合計金額（定価）。使わなければ0",
                 min_value=0, step=100, value=0,
             )
- 
-        st.markdown("---")
-        picked_item = st.selectbox("品名（家電など、買い替え時期を見たい物のとき・任意）", [""] + past_items)
-        new_item = st.text_input("品名（新しい品名はこちらに入力。例：冷蔵庫、エアコン(リビング)）")
-        amount = st.number_input(
-            "金額（円）※このカテゴリ分として実際に支払った額",
-            min_value=0, step=100, value=0,
-        )
-        card_amount = st.number_input(
-            "うちクレジットカード利用額（円）※会計全体のカード払い額。なければ0",
-            min_value=0, step=100, value=0,
-        )
 
-        st.markdown("---")
-        st.markdown("🧾 **【同じ会計に、ほかのカテゴリの買い物も含まれる場合】**")
-        st.caption(
-            "上の「金額」にはこのカテゴリ分だけを入力し、残りを下の表に追加してください（行は表の下の＋で増やせます）。"
-            "日付・お店・支払い区分などは共通になり、カード利用額は金額に応じて自動で振り分けます。"
-        )
-        extra_df = st.data_editor(
-            pd.DataFrame({
-                "カテゴリ": pd.Series(dtype="object"),
-                "金額": pd.Series(dtype="int64"),
-                "品名": pd.Series(dtype="object"),
-            }),
-            num_rows="dynamic",
-            column_config={
-                "カテゴリ": st.column_config.SelectboxColumn(options=CATEGORIES),
-                "金額": st.column_config.NumberColumn(min_value=0, step=100, format="%d"),
-                "品名": st.column_config.TextColumn(),
-            },
-            hide_index=True,
-            key="extra_rows",
-        )
- 
-        user_memo = st.text_input("メモ（自由記入）")
+        amount = st.number_input("金額（円）※実際に支払った額", min_value=0, step=100, value=0)
+        by_card = st.checkbox("💳 クレジットカードで支払った（全額）")
+        user_memo = st.text_input("メモ（任意）")
+        with st.expander("その他の項目"):
+            purchase_place = st.radio("購入場所", ["実店舗", "ネット販売"], horizontal=True)
         submit_button = st.form_submit_button(label="記録する")
- 
+
     if submit_button:
-        store = new_store.strip() or picked_store
-        item = new_item.strip() or picked_item
-
-        # --- 記録する行を組み立てる（1行目＝上の入力、2行目以降＝同じ会計の追加分）---
-        rows = []
-        if amount > 0:
-            rows.append({"カテゴリ": category, "金額": int(amount), "品名": item})
-        extra_error = False
-        if extra_df is not None:
-            for _, r in extra_df.iterrows():
-                c = r.get("カテゴリ")
-                a = r.get("金額")
-                c = "" if pd.isna(c) else str(c).strip()
-                a = 0 if pd.isna(a) else int(a)
-                p = r.get("品名")
-                p = "" if pd.isna(p) else str(p).strip()
-                if a > 0 and not c:
-                    extra_error = True
-                elif c and a > 0:
-                    rows.append({"カテゴリ": c, "金額": a, "品名": p})
-        total_amount = sum(r["金額"] for r in rows)
-
         if members and not person:
             st.warning("支払い区分を選んでください。")
-        elif extra_error:
-            st.error("下の表に、カテゴリが未選択の行があります。カテゴリを選んでください。")
-        elif total_amount == 0:
+        elif amount == 0:
             st.warning("金額が0円です。金額を入力してください。")
-        elif card_amount > total_amount:
-            st.error("カード利用額が支払い総額を超えています。入力を確認してください。")
         else:
             memo_parts = []
             if category == "外食" and total_price > amount:
                 memo_parts.append(f"【総額:{total_price:,}円 / 優待利用:{total_price - amount:,}円】")
             if user_memo.strip():
                 memo_parts.append(user_memo.strip())
-            main_memo = " ".join(memo_parts)
-            other_memo = user_memo.strip()
 
             # 同じ内容の記録がすでにあれば、あとで知らせる（重複入力の防止）
-            is_dup = any(
-                bool(
-                    (
-                        (existing["日付"] == pd.Timestamp(date))
-                        & (existing["カテゴリ"] == r["カテゴリ"])
-                        & (existing["店名"] == store)
-                        & (existing["金額"] == r["金額"])
-                    ).any()
-                )
-                for r in rows
+            is_dup = bool(
+                (
+                    (existing["日付"] == pd.Timestamp(date))
+                    & (existing["カテゴリ"] == category)
+                    & (existing["店名"] == store)
+                    & (existing["金額"] == int(amount))
+                ).any()
             )
 
-            cards = split_card_amount(card_amount, [r["金額"] for r in rows])
-            records = []
-            for i, (r, cd) in enumerate(zip(rows, cards)):
-                is_main = (r["カテゴリ"] == category and i == 0)
-                records.append({
-                    "日付": date.strftime("%Y-%m-%d"),
-                    "カテゴリ": r["カテゴリ"],
-                    "店名": store,
-                    "金額": r["金額"],
-                    "カード利用額": cd,
-                    "入力者": person or "",
-                    "購入場所": purchase_place,
-                    "メモ": main_memo if is_main else other_memo,
-                    "品名": r["品名"],
-                })
-            append_records(records)
+            append_records([{
+                "日付": date.strftime("%Y-%m-%d"),
+                "カテゴリ": category,
+                "店名": store,
+                "金額": int(amount),
+                "カード利用額": int(amount) if by_card else 0,
+                "入力者": person or "",
+                "購入場所": purchase_place,
+                "メモ": " ".join(memo_parts),
+                "品名": item,
+            }])
             if person:
                 st.session_state["last_person"] = person
-            if len(records) > 1:
-                st.success(f"{len(records)}件に分けて記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
-            else:
-                st.success("記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
+            st.success("記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
             if is_dup:
                 st.warning(
                     "⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
