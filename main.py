@@ -413,19 +413,16 @@ else:
 tab1, tab2, tab3, tab4 = st.tabs(["📝 支出の入力", "📊 レポート・履歴・印刷", "🔍 分析", "📥 受付箱"])
  
 # ==========================================
-# タブ1：支出の入力
-# ==========================================
-# ==========================================
-# タブ1：支出の入力（シンプル版）
-#   ・「同じ会計に、ほかのカテゴリの買い物も含まれる場合」の表をなくしました
-#     （複数カテゴリのレシートは、「📥 受付箱」から、品目ごとに自動で登録します）
-#   ・お店・品名は、1つの欄で「選ぶ」も「入力する」もできます
-#   ・品名は、長く使う物（家電など）のカテゴリを選んだときだけ出ます
-#   ・クレジットカードは、金額を入れる代わりに、チェック1つ（全額カード払い）にしました
+# タブ1：支出の入力（v2）
+#   ・カード払いは「現金・その他 / カード（全額）/ カード（一部）」から選び、一部のときだけ金額欄が出ます
+#   ・株主優待は、どのカテゴリでも使えます（チェックを入れると、優待の名前・使った量・単位の欄が出ます）
+#   ・「記録する」のあとは、入力欄が空になります（日付とカテゴリは、そのまま残ります）
 # ==========================================
 
 # 品名の欄を出すカテゴリ（長く使う物。増やしたいときは、ここに書き足します）
 LONG_LIFE_CATEGORIES = ["家電"]
+# 優待の使った量の単位
+YUTAI_UNITS = ["円", "枚", "回"]
 
 
 def pick_or_type(label, options, key, placeholder="選ぶか、そのまま入力"):
@@ -445,10 +442,18 @@ with tab1:
     st.header("支出の入力")
     st.caption("レシートの写真は「📥 受付箱」から、品目ごとに自動で登録できます。ここは、レシートのない支出や、手入力用です。")
 
+    flash = st.session_state.pop("flash", None)          # 前回の「記録しました」の知らせ
+    if flash:
+        st.success(flash[0])
+        for w in flash[1:]:
+            st.warning(w)
+
+    fv = st.session_state.get("form_ver", 0)             # 記録のあと、入力欄を空にするための番号
     existing = load_data()
     members = load_members()
     past_stores = sorted({s for s in existing["店名"] if s})
     past_items = sorted({s for s in existing["品名"] if s})
+    past_yutai = sorted({s for s in existing["優待名"] if s})
 
     c1, c2 = st.columns(2)
     with c1:
@@ -456,47 +461,66 @@ with tab1:
     with c2:
         category = st.selectbox("カテゴリ", CATEGORIES, key="input_category")
 
-    with st.form(key="kakeibo_form", clear_on_submit=True):
-        person = None
-        if members:
-            last = st.session_state.get("last_person")
-            idx = members.index(last) if last in members else None
-            person = st.selectbox("支払い区分", members, index=idx, placeholder="選んでください")
-        else:
-            st.info("支払い区分が未登録です。「🔍 分析」タブの「支払い区分の登録」から登録できます。")
+    person = None
+    if members:
+        last = st.session_state.get("last_person")
+        idx = members.index(last) if last in members else None
+        person = st.selectbox("支払い区分", members, index=idx, placeholder="選んでください", key=f"person_{fv}")
+    else:
+        st.info("支払い区分が未登録です。「🔍 分析」タブの「支払い区分の登録」から登録できます。")
 
-        store = pick_or_type("お店の名前（任意）", past_stores, key="in_store")
+    store = pick_or_type("お店の名前（任意）", past_stores, key=f"in_store_{fv}")
 
-        item = ""
-        if category in LONG_LIFE_CATEGORIES:
-            item = pick_or_type("品名（買い替え時期を見るための記録。例：冷蔵庫、エアコン(リビング)）",
-                                past_items, key="in_item")
+    item = ""
+    if category in LONG_LIFE_CATEGORIES:
+        item = pick_or_type("品名（買い替え時期を見るための記録。例：冷蔵庫、エアコン(リビング)）",
+                            past_items, key=f"in_item_{fv}")
 
-        total_price = 0
-        if category == "外食":
-            total_price = st.number_input(
-                "🍽️ 株主優待を使ったとき：メニューの合計金額（定価）。使わなければ0",
-                min_value=0, step=100, value=0,
-            )
+    amount = st.number_input(
+        "金額（円）※実際に支払った額（株主優待で払った分は含めません）",
+        min_value=0, step=100, value=0, key=f"amount_{fv}",
+    )
 
-        amount = st.number_input("金額（円）※実際に支払った額", min_value=0, step=100, value=0)
-        by_card = st.checkbox("💳 クレジットカードで支払った（全額）")
-        user_memo = st.text_input("メモ（任意）")
-        with st.expander("その他の項目"):
-            purchase_place = st.radio("購入場所", ["実店舗", "ネット販売"], horizontal=True)
-        submit_button = st.form_submit_button(label="記録する")
+    pay = st.radio("支払い方法", ["現金・その他", "カード（全額）", "カード（一部）"],
+                   horizontal=True, key=f"pay_{fv}")
+    card_part = 0
+    if pay == "カード（一部）":
+        card_part = st.number_input("うち、カードで払った額（円）", min_value=0, step=100, value=0,
+                                    key=f"card_part_{fv}")
 
-    if submit_button:
+    use_yutai = st.checkbox("🎫 株主優待を使った", key=f"use_yutai_{fv}")
+    yu_name, yu_qty, yu_unit = "", 0, ""
+    if use_yutai:
+        yu_name = pick_or_type("優待の名前（会社名・優待の内容。例：○○食堂 500円券）", past_yutai,
+                               key=f"yu_name_{fv}")
+        u1, u2 = st.columns([3, 1])
+        with u1:
+            yu_qty = st.number_input("優待で支払った量（円なら金額、枚・回なら数）",
+                                     min_value=0, step=1, value=0, key=f"yu_qty_{fv}")
+        with u2:
+            yu_unit = st.selectbox("単位", YUTAI_UNITS, key=f"yu_unit_{fv}")
+
+    user_memo = st.text_input("メモ（任意）", key=f"memo_{fv}")
+    with st.expander("その他の項目"):
+        purchase_place = st.radio("購入場所", ["実店舗", "ネット販売"], horizontal=True, key=f"place_{fv}")
+
+    if st.button("記録する", type="primary", key="record_btn"):
+        yutai_used = bool(use_yutai and yu_qty > 0)
         if members and not person:
             st.warning("支払い区分を選んでください。")
-        elif amount == 0:
-            st.warning("金額が0円です。金額を入力してください。")
+        elif amount == 0 and not yutai_used:
+            st.warning("金額が0円です。金額を入力してください（優待だけで払った場合は、優待の量を入れてください）。")
+        elif pay == "カード（一部）" and card_part > amount:
+            st.error("カードで払った額が、金額を超えています。入力を確認してください。")
+        elif use_yutai and (not yu_name or yu_qty == 0):
+            st.warning("優待の名前と、優待で支払った量を入れてください。")
         else:
-            memo_parts = []
-            if category == "外食" and total_price > amount:
-                memo_parts.append(f"【総額:{total_price:,}円 / 優待利用:{total_price - amount:,}円】")
-            if user_memo.strip():
-                memo_parts.append(user_memo.strip())
+            if pay == "カード（全額）":
+                card_amount = int(amount)
+            elif pay == "カード（一部）":
+                card_amount = int(card_part)
+            else:
+                card_amount = 0
 
             # 同じ内容の記録がすでにあれば、あとで知らせる（重複入力の防止）
             is_dup = bool(
@@ -513,20 +537,27 @@ with tab1:
                 "カテゴリ": category,
                 "店名": store,
                 "金額": int(amount),
-                "カード利用額": int(amount) if by_card else 0,
+                "カード利用額": card_amount,
                 "入力者": person or "",
                 "購入場所": purchase_place,
-                "メモ": " ".join(memo_parts),
+                "メモ": user_memo.strip(),
                 "品名": item,
+                "優待名": yu_name if yutai_used else "",
+                "優待使用量": int(yu_qty) if yutai_used else 0,
+                "優待単位": yu_unit if yutai_used else "",
             }])
             if person:
                 st.session_state["last_person"] = person
-            st.success("記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。")
+            msg = ["記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。"]
+            if yutai_used:
+                msg[0] += f"（優待：{yu_name} {int(yu_qty):,}{yu_unit}）"
             if is_dup:
-                st.warning(
-                    "⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
-                    "重複でないか確認してください（レポートタブで削除できます）。"
-                )
+                msg.append("⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
+                           "重複でないか確認してください（レポートタブで削除できます）。")
+            st.session_state["flash"] = msg
+            st.session_state["form_ver"] = fv + 1               # 入力欄を空にする
+            st.rerun()
+
 
 # ==========================================
 # タブ4:受付箱（OCR受付アプリから取り込む）
