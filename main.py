@@ -31,10 +31,10 @@ DATA_SHEET = "家計簿"
 MEMBERS_SHEET = "入力者"
  
 # ★「品名」を末尾に追加（家電などの買い替え時期を見るため）
-COLUMNS = ["日付", "カテゴリ", "店名", "金額", "カード利用額", "入力者", "購入場所", "メモ", "品名", "優待名", "優待使用量", "優待単位"]
+COLUMNS = ["日付", "カテゴリ", "店名", "金額", "カード利用額", "入力者", "購入場所", "メモ", "品名", "優待名", "優待使用量", "優待単位", "優待連携"]
 MEMBER_COLUMNS = ["名前"]
 NUM_COLS = ["金額", "カード利用額", "優待使用量"]
-TEXT_COLS = ["カテゴリ", "店名", "入力者", "購入場所", "メモ", "品名", "優待名", "優待単位"]
+TEXT_COLS = ["カテゴリ", "店名", "入力者", "購入場所", "メモ", "品名", "優待名", "優待単位", "優待連携"]
  
 # ★「家電」を追加
 CATEGORIES = [
@@ -437,6 +437,59 @@ def pick_or_type(label, options, key, placeholder="選ぶか、そのまま入�
         typed = st.text_input(f"{label}（新しい場合はこちらに入力）", key=key + "_new")
         return (typed or picked or "").strip()
 
+# ==========================================
+# タブ1：支出の入力（v3）
+#   ・カード払いは「現金・その他 / カード（全額）/ カード（一部）」から選び、一部のときだけ金額欄が出ます
+#   ・株主優待は、どのカテゴリでも使えます。優待アプリの「使える優待」から選ぶと、
+#     単位と残りが自動で出て、記録すると優待アプリの残りも自動で更新されます
+#   ・優待アプリにつなげない設定のとき（またはつながらないとき）は、優待の名前・量・単位を手入力します
+#   ・「記録する」のあとは、入力欄が空になります（日付とカテゴリは、そのまま残ります）
+# ==========================================
+try:
+    import yutai_link                       # 優待アプリの残りを読み書きする部品
+except ImportError:
+    yutai_link = None
+
+# 品名の欄を出すカテゴリ（長く使う物。増やしたいときは、ここに書き足します）
+LONG_LIFE_CATEGORIES = ["家電"]
+# 手入力のときの、優待の単位
+YUTAI_UNITS = ["円", "枚", "回", "ポイント", "個", "セット", "ケース", "部"]
+# 優待の選択肢に出す名義。None なら全員分。例：["やす"] にすると、やすの優待だけが出ます
+YUTAI_OWNERS = None
+
+
+def _yutai_creds():
+    return json.loads(st.secrets["gspread"]["json_secrets"])
+
+
+def _yutai_sheet_id():
+    try:
+        return st.secrets.get("YUTAI_SPREADSHEET_ID")
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_yutai_options():
+    """優待アプリの「使える優待」の一覧（期限が近い順）。1分間は覚えておく。"""
+    opts = yutai_link.list_usable(_yutai_creds(), _yutai_sheet_id())
+    if YUTAI_OWNERS is not None:
+        opts = [o for o in opts if o["owner"] in YUTAI_OWNERS]
+    return opts
+
+
+def pick_or_type(label, options, key, placeholder="選ぶか、そのまま入力"):
+    """過去の入力から選ぶことも、新しく入力することも、1つの欄でできるようにする。
+    古い版のStreamlitでは、「選ぶ欄」と「入力欄」の2つに分けて出す。"""
+    try:
+        v = st.selectbox(label, list(options), index=None, accept_new_options=True,
+                         placeholder=placeholder, key=key)
+        return (v or "").strip()
+    except TypeError:
+        picked = st.selectbox(f"{label}（過去から選ぶ）", [""] + list(options), key=key)
+        typed = st.text_input(f"{label}（新しい場合はこちらに入力）", key=key + "_new")
+        return (typed or picked or "").strip()
+
 
 with tab1:
     st.header("支出の入力")
@@ -488,32 +541,75 @@ with tab1:
         card_part = st.number_input("うち、カードで払った額（円）", min_value=0, step=100, value=0,
                                     key=f"card_part_{fv}")
 
+    # ---------- 株主優待 ----------
     use_yutai = st.checkbox("🎫 株主優待を使った", key=f"use_yutai_{fv}")
-    yu_name, yu_qty, yu_unit = "", 0, ""
+    yu_sel, yu_all = None, False                         # 優待アプリから選んだ優待／「全部使った」
+    yu_name, yu_qty, yu_unit = "", 0.0, ""
+    linked = False                                       # 優待アプリとつながっているか
     if use_yutai:
-        yu_name = pick_or_type("優待の名前（会社名・優待の内容。例：○○食堂 500円券）", past_yutai,
-                               key=f"yu_name_{fv}")
-        u1, u2 = st.columns([3, 1])
-        with u1:
-            yu_qty = st.number_input("優待で支払った量（円なら金額、枚・回なら数）",
-                                     min_value=0, step=1, value=0, key=f"yu_qty_{fv}")
-        with u2:
-            yu_unit = st.selectbox("単位", YUTAI_UNITS, key=f"yu_unit_{fv}")
+        options = []
+        if yutai_link is not None and _yutai_sheet_id():
+            try:
+                options = load_yutai_options()
+                linked = True
+            except Exception as e:
+                st.warning(f"優待アプリのデータを読み込めませんでした（{type(e).__name__}）。"
+                           "いったん手入力で記録できます（優待アプリの残りは、あとで手で更新してください）。")
+        if linked and not options:
+            st.info("優待アプリに、使える優待（到着済みで、未使用のもの）がありません。")
+        if linked and options:
+            owners = list(dict.fromkeys(o["owner"] for o in options))
+            oi = owners.index(person) if person in owners else 0
+            owner = st.selectbox("優待の名義", owners, index=oi, key=f"yu_owner_{fv}")
+            opts = [o for o in options if o["owner"] == owner]
+            labels = {o["key"]: o["label"] for o in opts}
+            sel_key = st.selectbox("使った優待（期限が近い順）", list(labels), format_func=labels.get,
+                                   key=f"yu_sel_{fv}_{owner}")
+            yu_sel = next(o for o in opts if o["key"] == sel_key)
+            yu_name, yu_unit = yu_sel["name"], yu_sel["unit"]
+            st.markdown(f"**現在の残り:** {yu_sel['remaining_text']}")
+            if yu_sel["remaining"] is not None:
+                step = 100.0 if yu_unit == "円" else 1.0
+                suffix = f"（{yu_unit}）" if yu_unit else ""
+                yu_qty = st.number_input(f"優待で支払った量{suffix}", min_value=0.0, value=0.0,
+                                         step=step, format="%g", key=f"yu_qty_{fv}_{sel_key}")
+                if yu_qty > yu_sel["remaining"]:
+                    st.error(f"残り（{yu_sel['remaining_text']}）より多くは使えません。")
+                elif yu_qty > 0:
+                    left = round(yu_sel["remaining"] - yu_qty, 6)
+                    st.caption(f"記録すると、優待アプリの残りが {yu_sel['remaining_text']} → "
+                               f"{left:g}{yu_unit} になります。")
+            else:
+                st.caption("この優待は、数量が未入力のため、残りを計算できません。")
+                yu_all = st.checkbox("全部使った（利用完了にする）", key=f"yu_all_{fv}_{sel_key}")
+        elif not linked or not options:
+            if not linked:                               # 手入力
+                yu_name = pick_or_type("優待の名前（会社名・優待の内容。例：○○食堂 500円券）", past_yutai,
+                                       key=f"yu_name_{fv}")
+                u1, u2 = st.columns([3, 1])
+                with u1:
+                    yu_qty = st.number_input("優待で支払った量（円なら金額、枚・回なら数）",
+                                             min_value=0.0, step=1.0, value=0.0, format="%g", key=f"yu_qty_m_{fv}")
+                with u2:
+                    yu_unit = st.selectbox("単位", YUTAI_UNITS, key=f"yu_unit_{fv}")
 
     user_memo = st.text_input("メモ（任意）", key=f"memo_{fv}")
     with st.expander("その他の項目"):
         purchase_place = st.radio("購入場所", ["実店舗", "ネット販売"], horizontal=True, key=f"place_{fv}")
 
     if st.button("記録する", type="primary", key="record_btn"):
-        yutai_used = bool(use_yutai and yu_qty > 0)
+        yutai_used = bool(use_yutai and yu_name and (yu_qty > 0 or yu_all))
+        over = bool(yu_sel and yu_sel["remaining"] is not None and yu_qty > yu_sel["remaining"])
         if members and not person:
             st.warning("支払い区分を選んでください。")
         elif amount == 0 and not yutai_used:
             st.warning("金額が0円です。金額を入力してください（優待だけで払った場合は、優待の量を入れてください）。")
         elif pay == "カード（一部）" and card_part > amount:
             st.error("カードで払った額が、金額を超えています。入力を確認してください。")
-        elif use_yutai and (not yu_name or yu_qty == 0):
-            st.warning("優待の名前と、優待で支払った量を入れてください。")
+        elif use_yutai and not yutai_used:
+            st.warning("優待の名前（または、使った優待の選択）と、優待で支払った量を入れてください。")
+        elif over:
+            st.error("優待で支払った量が、残りを超えています。入力を確認してください。")
         else:
             if pay == "カード（全額）":
                 card_amount = int(amount)
@@ -521,6 +617,24 @@ with tab1:
                 card_amount = int(card_part)
             else:
                 card_amount = 0
+
+            warns, link_flag, link_text = [], "", ""
+            used_qty = float(yu_qty)
+            # 優待アプリとつながっているときは、先に優待アプリの残りを更新する
+            if yutai_used and yu_sel is not None:
+                note = f"家計簿：{category}" + (f" {store}" if store else "")
+                try:
+                    _, old_t, new_t, _s = yutai_link.apply_usage(
+                        _yutai_creds(), _yutai_sheet_id(), yu_sel["id"], yu_sel["bi"],
+                        None if yu_all else used_qty, note=note)
+                    link_flag = f"済:{yu_sel['key']}"
+                    link_text = f"（優待アプリの残り：{old_t} → {new_t}）"
+                    if yu_all:
+                        used_qty = float(yu_sel["remaining"] or 0)
+                except Exception as e:
+                    link_flag = f"未:{yu_sel['key']}"
+                    warns.append(f"⚠️ 優待アプリの残りを更新できませんでした（{e}）。"
+                                 "優待アプリの「使用を記録」で、手で更新してください。")
 
             # 同じ内容の記録がすでにあれば、あとで知らせる（重複入力の防止）
             is_dup = bool(
@@ -531,30 +645,35 @@ with tab1:
                     & (existing["金額"] == int(amount))
                 ).any()
             )
-
-            append_records([{
-                "日付": date.strftime("%Y-%m-%d"),
-                "カテゴリ": category,
-                "店名": store,
-                "金額": int(amount),
-                "カード利用額": card_amount,
-                "入力者": person or "",
-                "購入場所": purchase_place,
-                "メモ": user_memo.strip(),
-                "品名": item,
-                "優待名": yu_name if yutai_used else "",
-                "優待使用量": int(yu_qty) if yutai_used else 0,
-                "優待単位": yu_unit if yutai_used else "",
-            }])
+            try:
+                append_records([{
+                    "日付": date.strftime("%Y-%m-%d"),
+                    "カテゴリ": category,
+                    "店名": store,
+                    "金額": int(amount),
+                    "カード利用額": card_amount,
+                    "入力者": person or "",
+                    "購入場所": purchase_place,
+                    "メモ": user_memo.strip(),
+                    "品名": item,
+                    "優待名": yu_name if yutai_used else "",
+                    "優待使用量": int(round(used_qty)) if yutai_used else 0,
+                    "優待単位": yu_unit if yutai_used else "",
+                    "優待連携": link_flag,
+                }])
+            except Exception as e:
+                st.error(f"家計簿への記録に失敗しました（{e}）。"
+                         + ("※ 優待アプリの残りは、すでに更新されています。" if link_flag.startswith("済") else ""))
+                st.stop()
             if person:
                 st.session_state["last_person"] = person
             msg = ["記録しました！「📊 レポート・履歴・印刷」タブから内容を確認できます。"]
             if yutai_used:
-                msg[0] += f"（優待：{yu_name} {int(yu_qty):,}{yu_unit}）"
+                msg[0] += f"（優待：{yu_name} {used_qty:g}{yu_unit}）{link_text}"
             if is_dup:
-                msg.append("⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
-                           "重複でないか確認してください（レポートタブで削除できます）。")
-            st.session_state["flash"] = msg
+                warns.append("⚠️ 同じ日付・カテゴリ・店名・金額の記録が、すでにあります。"
+                             "重複でないか確認してください（レポートタブで削除できます）。")
+            st.session_state["flash"] = msg + warns
             st.session_state["form_ver"] = fv + 1               # 入力欄を空にする
             st.rerun()
 
